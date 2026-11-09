@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Multiview
+Comment=Watch live TV and IPTV streams side by side in a grid
+Comment[es]=Mira TV en directo y streams IPTV lado a lado en una cuadrícula
+Exec=multiview
+Icon=multiview
+Terminal=false
+Categories=AudioVideo;Video;TV;Player;
+StartupWMClass=multiview
