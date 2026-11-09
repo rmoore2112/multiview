@@ -2,6 +2,8 @@
 
 **Watch several live TV and IPTV streams at once, in a grid.**
 
+![Multiview playing Big Buck Bunny next to three live HDHomeRun channels](docs/screenshot.jpg)
+
 Multiview is a small native app for [Omarchy](https://omarchy.org). Point it at
 an HDHomeRun tuner and pick channels from its lineup, or paste any stream URL:
 HTTP, HLS (`.m3u8`), RTSP, or UDP. Every tile plays live. Audio follows the
