@@ -1,0 +1,204 @@
+#!/usr/bin/python3
+"""Plays the grid server's stream full screen, and follows the web page.
+
+mpv runs all the time. Every channel's sound arrives in the stream; the four
+tracks are merged into eight channels and `pan` picks the pair to hear, so
+changing the audio is instant.
+"""
+import base64, json, os, socket, subprocess, sys, threading, time, urllib.request
+
+SERVER = sys.argv[1].rstrip("/")
+RUNTIME = os.environ.get("XDG_RUNTIME_DIR", "/tmp")
+SOCKET = os.path.join(RUNTIME, "multiview-player.sock")
+# Cleared by a reboot, so the QR code shows once each time the Pi comes on.
+QR_FILE = os.path.join(RUNTIME, "multiview-qr.bgra")
+QR_WIDTH, QR_SECONDS, QR_MARGIN = 400, 60, 48
+FIRST_LOGO, LOGOS = 2, 4        # overlays 0 and 1 are the QR code and the warning
+pan = lambda slot: f"lavfi=[pan=stereo|c0=c{slot * 2}|c1=c{slot * 2 + 1}]"
+
+# The Pi 2 only keeps up when the decoder's frames go straight to the display's
+# primary plane; every other route drops frames.
+MPV = ["mpv", "--no-config", "--idle=yes", "--force-window=yes", "--fs", "--ytdl=no", "--profile=fast",
+       "--vo=gpu", "--gpu-context=drm", "--drm-mode=1920x1080@59.94", "--hwdec=v4l2m2m",
+       "--gpu-hwdec-interop=drmprime-overlay", "--drm-draw-plane=overlay", "--drm-drmprime-video-plane=primary",
+       "--audio-device=alsa/hdmi:CARD=vc4hdmi,DEV=0", "--cache=yes", "--cache-pause-initial=yes",
+       "--cache-pause-wait=4", "--demuxer-max-bytes=24MiB", "--demuxer-max-back-bytes=0", "--network-timeout=60",
+       "--lavfi-complex=[aid1][aid2][aid3][aid4]amerge=inputs=4[ao]", f"--af={pan(0)}",
+       "--msg-level=all=warn", "--input-terminal=no", "--osc=no", f"--input-ipc-server={SOCKET}"]
+
+
+def log(message):
+    print(message, flush=True)
+
+
+class Mpv:
+    def __init__(self):
+        if os.path.exists(SOCKET):
+            os.unlink(SOCKET)
+        self.process = subprocess.Popen(MPV, stdin=subprocess.DEVNULL)
+        self.lock, self.count = threading.Lock(), 0
+        for _ in range(100):
+            try:
+                self.sock = socket.socket(socket.AF_UNIX)
+                self.sock.settimeout(10)
+                self.sock.connect(SOCKET)
+                break
+            except OSError:
+                time.sleep(0.2)
+        else:
+            raise RuntimeError("mpv did not start")
+        self.lines = self.sock.makefile("r", encoding="utf-8", errors="replace")
+
+    def command(self, *command):
+        with self.lock:
+            self.count += 1
+            self.sock.sendall(json.dumps({"command": command, "request_id": self.count}).encode() + b"\n")
+            for line in self.lines:
+                answer = json.loads(line)
+                if answer.get("request_id") == self.count and "error" in answer:
+                    return answer.get("data") if answer["error"] == "success" else None
+        raise RuntimeError("mpv went away")
+
+
+wanted = {"rev": 0, "gen": 0, "on": False, "slot": 0, "volume": 80, "muted": False}
+changed = threading.Event()
+
+
+def follow():
+    global wanted
+    offline = False
+    while True:
+        try:
+            with urllib.request.urlopen(f"{SERVER}/api/player?rev={wanted['rev']}", timeout=40) as response:
+                wanted = json.load(response)
+            if offline:
+                log("server is back")
+            offline = False
+            changed.set()
+        except Exception as error:
+            if not offline:
+                log(f"can't reach the server: {error}")
+            offline = True
+            time.sleep(3)
+
+
+def show_qr(mpv, overlay=0, query="", path=QR_FILE):
+    """Puts the web page's QR code in the lower right corner."""
+    with urllib.request.urlopen(f"{SERVER}/api/qr{query}", timeout=15) as response:
+        card = response.read()
+    with open(path, "wb") as f:
+        f.write(card)
+    height = len(card) // (QR_WIDTH * 4)
+    screen = mpv.command("get_property", "osd-dimensions") or {}
+    x = (screen.get("w") or 1920) - QR_WIDTH - QR_MARGIN
+    y = (screen.get("h") or 1080) - height - QR_MARGIN
+    mpv.command("overlay-add", overlay, x, y, path, 0, "bgra", QR_WIDTH, height, QR_WIDTH * 4)
+    log(f"showing the QR code at {x},{y}")
+
+
+def show_logos(mpv):
+    """Channel logos, one overlay each; the server says where they go."""
+    with urllib.request.urlopen(f"{SERVER}/api/logos", timeout=10) as response:
+        cards = json.load(response)
+    for n, card in enumerate(cards[:LOGOS]):
+        path = os.path.join(RUNTIME, f"multiview-logo-{n}.bgra")
+        with open(path, "wb") as f:
+            f.write(base64.b64decode(card["data"]))
+        mpv.command("overlay-add", FIRST_LOGO + n, card["x"], card["y"], path, 0, "bgra", card["w"], card["h"], card["w"] * 4)
+
+
+def hide_logos(mpv):
+    for n in range(LOGOS):
+        mpv.command("overlay-remove", FIRST_LOGO + n)
+
+
+def ask_first():
+    """After a power-on the page asks what to watch, so a grid that was playing
+    when the power went is not started again, taking the tuners with it."""
+    global wanted
+    request = urllib.request.Request(f"{SERVER}/api/action", b'{"action": "power", "on": false}',
+                                     {"Content-Type": "application/json"})
+    urllib.request.urlopen(request, timeout=15).close()
+    wanted = {**wanted, "on": False}
+
+
+def main():
+    mpv = Mpv()
+    asked = warned = playing = logos = False
+    qr_tries, qr_until = 0 if os.path.exists(QR_FILE) else 3, None
+    threading.Thread(target=follow, daemon=True).start()
+    shown, slot, volume, muted = None, 0, None, None
+    position, moved, loaded = None, time.monotonic(), 0
+    while True:
+        changed.wait(1)
+        changed.clear()
+        want, now = wanted, time.monotonic()
+        # The first answer means the server, and so the page, can be reached.
+        if qr_tries and want["rev"]:
+            qr_tries -= 1
+            try:
+                if not asked:
+                    ask_first()
+                    asked, want = True, wanted
+                show_qr(mpv)
+                qr_tries, qr_until = 0, now + QR_SECONDS
+            except (OSError, ValueError) as error:
+                log(f"no QR code: {error}")
+        if qr_until and now >= qr_until:
+            mpv.command("overlay-remove", 0)
+            qr_until = None
+            log("QR code hidden")
+        # A last call before the server switches itself off.
+        if bool(want.get("warning")) != warned:
+            warned = not warned
+            try:
+                show_qr(mpv, 1, "?warning=1", QR_FILE + ".warning") if warned else mpv.command("overlay-remove", 1)
+            except (OSError, ValueError) as error:
+                log(f"no warning: {error}")
+        if want["slot"] != slot:
+            slot = want["slot"]
+            mpv.command("af", "set", pan(slot))
+        if want["volume"] != volume:
+            volume = want["volume"]
+            mpv.command("set_property", "volume", volume)
+        if want["muted"] != muted:
+            muted = want["muted"]
+            mpv.command("set_property", "mute", muted)
+        # Logos wait for the picture they belong to, and leave QR codes clear.
+        logos_now = bool(want.get("logos") and want["on"] and playing and want["gen"] == shown and not qr_until and not warned)
+        if logos_now != logos:
+            logos = logos_now
+            try:
+                show_logos(mpv) if logos else hide_logos(mpv)
+            except (OSError, ValueError, KeyError) as error:
+                log(f"no logos: {error}")
+        if not want["on"]:
+            playing = False
+            if shown is not None:
+                mpv.command("stop")
+                shown = None
+                log("off")
+            continue
+        current = mpv.command("get_property", "time-pos")
+        if current != position:
+            position, moved = current, now
+            # Just after loading, the position can still be the old stream's.
+            if current and 1 < now - loaded and current < now - loaded + 1:
+                if not playing:
+                    changed.set()
+                playing = True
+        # A changed grid replaces the picture at once. Otherwise the stream only
+        # reloads when it ended, after playing out what was already buffered.
+        ended = mpv.command("get_property", "idle-active") and now - loaded > 3
+        stuck = now - moved > 60
+        if want["gen"] != shown or ended or stuck:
+            log("loading" + (" after the stream ended" if want["gen"] == shown and ended else " after a stall" if stuck and want["gen"] == shown else ""))
+            shown, loaded, moved, playing = want["gen"], now, now, False
+            if logos:
+                logos = False
+                hide_logos(mpv)
+            mpv.command("loadfile", f"{SERVER}/stream.ts?gen={shown}", "replace")
+
+
+if __name__ == "__main__":
+    main()
