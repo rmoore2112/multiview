@@ -5,6 +5,8 @@
 
 #include "backend.h"
 #include "hdhomerun.h"
+#include "playlist.h"
+#include "server.h"
 #include <QSignalSpy>
 #include "theme.h"
 #include "translator.h"
@@ -142,6 +144,31 @@ private slots:
         QCOMPARE(restored.tile(0).value("name").toString(), QString("Sports"));
     }
 
+    void puttingAwayKeepsTheLastGrid()
+    {
+        QTemporaryDir dir;
+        const QString path = dir.filePath("multiview.json");
+        {
+            Backend backend(path);
+            backend.putAway();
+            QVERIFY(backend.lastGrid().isEmpty());
+            backend.addTile({{"url", "http://x/a"}, {"name", "A"}});
+            backend.putAway();
+            QCOMPARE(backend.count(), 0);
+            QCOMPARE(backend.lastGrid().size(), 1);
+        }
+        // Quitting from the menu, twice over, loses nothing.
+        for (int i = 0; i < 2; ++i) {
+            Backend backend(path);
+            QCOMPARE(backend.count(), 1);
+            backend.putAway();
+        }
+        Backend backend(path);
+        backend.putAway();
+        backend.setTiles(backend.lastGrid());
+        QCOMPARE(backend.tile(0).value("name").toString(), QString("A"));
+    }
+
     void addUrlNamesTheTile()
     {
         QTemporaryDir dir;
@@ -164,6 +191,7 @@ private slots:
             backend.setVolume(70);
             backend.setMuted(true);
             backend.setHdhomerunAddress("10.0.0.5");
+            backend.setPlaylistUrl(" http://iptv/output/m3u ");
         }
         Backend restored(path);
         QCOMPARE(restored.count(), 1);
@@ -171,6 +199,7 @@ private slots:
         QCOMPARE(restored.volume(), 70);
         QVERIFY(restored.muted());
         QCOMPARE(restored.hdhomerunAddress(), QString("10.0.0.5"));
+        QCOMPARE(restored.playlistUrl(), QString("http://iptv/output/m3u"));
     }
 
     void failuresAreExplained()
@@ -196,6 +225,121 @@ private slots:
         QVERIFY(channels[2].toMap().value("silent").toBool());
         HdHomeRun::parseLineup("{nope", &error);
         QVERIFY(!error.isEmpty());
+    }
+
+    void playlistParses()
+    {
+        const QByteArray m3u = "#EXTM3U x-tvg-url=\"http://iptv/epg\"\r\n"
+            "#EXTINF:-1 tvg-id=\"a\" tvg-name=\"News\" tvg-chno=\"101\" group-title=\"News, Local\",News, Live\r\n"
+            "#EXTVLCOPT:http-user-agent=x\r\n"
+            "http://iptv/proxy/ts/stream/abc\r\n\r\n"
+            "#EXTINF:-1 tvg-name=\"Sports\",\n/stream/2?a=1&b=2\n"
+            "http://iptv/bare.ts\n";
+        QString error;
+        const QVariantList channels = Playlist::parse(m3u, QUrl("http://iptv/output/m3u"), &error);
+        QVERIFY(error.isEmpty());
+        QCOMPARE(channels.size(), 3);
+        QCOMPARE(channels[0].toMap().value("number").toString(), QString("101"));
+        QCOMPARE(channels[0].toMap().value("name").toString(), QString("News, Live"));
+        QCOMPARE(channels[0].toMap().value("url").toString(), QString("http://iptv/proxy/ts/stream/abc"));
+        QCOMPARE(channels[1].toMap().value("name").toString(), QString("Sports"));
+        QCOMPARE(channels[1].toMap().value("url").toString(), QString("http://iptv/stream/2?a=1&b=2"));
+        QCOMPARE(channels[2].toMap().value("name").toString(), QString("bare.ts"));
+        QVERIFY(channels[2].toMap().value("number").toString().isEmpty());
+        QCOMPARE(HdHomeRun::adjacentIn(channels, "http://iptv/bare.ts", 1).value("number").toString(), QString("101"));
+
+        QVERIFY(Playlist::parse("{\"error\": \"Forbidden\"}", {}, &error).isEmpty());
+        QVERIFY(!error.isEmpty());
+        error.clear();
+        QVERIFY(Playlist::parse("#EXTM3U\n#EXT-X-VERSION:3\n#EXTINF:6,\nseg0.ts\n", {}, &error).isEmpty());
+        QVERIFY(!error.isEmpty());
+    }
+
+    void serverAddressesAndIds()
+    {
+        QCOMPARE(Server::baseUrl("10.0.0.2"), QString("http://10.0.0.2:8791"));
+        QCOMPARE(Server::baseUrl(" 10.0.0.2:80/ "), QString("http://10.0.0.2:80"));
+        QCOMPARE(Server::baseUrl("http://multiview.home.arpa/"), QString("http://multiview.home.arpa"));
+        QVERIFY(Server::baseUrl("  ").isEmpty());
+        // Ids match the server's: a channel number, or a hash of the path.
+        QCOMPARE(Server::idFromUrl("http://192.168.7.20:5004/auto/v3.1"), QString("hd:3.1"));
+        QCOMPARE(Server::idFromUrl("http://a:9191/proxy/ts/stream/abc"), Server::idFromUrl("http://b/proxy/ts/stream/abc"));
+        QCOMPARE(Server::idFromUrl("http://a/x"), QString("tv:629e2b1dc0b2"));
+        QVERIFY(Server::idFromUrl("rtsp://camera").isEmpty());
+    }
+
+    void serverListsParse()
+    {
+        const QVariantList channels = Server::parseChannels(
+            R"([{"id":"hd:3.1","number":"3.1","name":"WBTV","source":"Antenna","audio":true,"art":"hd:3.1"},
+                {"id":"tv:ab","number":"","name":"News","source":"Playlist","audio":false,"art":null}, {"name":"broken"}])", "http://s:1");
+        QCOMPARE(channels.size(), 2);
+        QCOMPARE(channels[0].toMap().value("url").toString(), QString("http://s:1/api/play?id=hd:3.1"));
+        QCOMPARE(channels[0].toMap().value("logo").toString(), QString("hd:3.1"));
+        QVERIFY(channels[1].toMap().value("silent").toBool());
+        QVERIFY(channels[1].toMap().value("logo").toString().isEmpty());
+
+        const QVariantList library = Server::parseLibrary(
+            R"([{"title":"Next up","items":[{"id":"jf:a","name":"A","year":null,"art":null},{"id":"jf:b","name":"B","year":1999}]},
+                {"title":"Library","items":[{"id":"jf:c","name":"C","folder":true}]}])");
+        QCOMPARE(library.size(), 3);
+        QCOMPARE(library[0].toMap().value("heading").toString(), QString("Next up"));
+        QVERIFY(library[1].toMap().value("heading").toString().isEmpty());
+        QCOMPARE(library[1].toMap().value("year").toInt(), 1999);
+        QCOMPARE(library[2].toMap().value("heading").toString(), QString("Library"));
+        QVERIFY(Server::parseLibrary("nope").isEmpty());
+    }
+
+    void serverTakesOverItsOwnChannels()
+    {
+        QTemporaryDir dir;
+        const QString path = dir.filePath("multiview.json");
+        {
+            Backend backend(path);
+            backend.addTile({{"url", "http://tuner:5004/auto/v3.1"}, {"number", "3.1"}, {"name", "One"}});
+            backend.addTile({{"url", "rtsp://camera"}, {"name", "Camera"}});
+            backend.savePreset("Mine");
+            backend.setServerAddress("10.0.0.1");
+            backend.setLogos(false);
+            backend.setResolver([](const Tile &tile) {
+                Tile adopted = tile;
+                if (Server::idFromUrl(tile.url) == "hd:3.1" || tile.id == "hd:3.1") {
+                    adopted.id = "hd:3.1";
+                    adopted.url = "http://server/api/play?id=hd:3.1";
+                }
+                return adopted;
+            });
+            const bool couldUndo = backend.canUndo();
+            backend.resolve();
+            QCOMPARE(backend.canUndo(), couldUndo);
+            QCOMPARE(backend.tile(0).value("url").toString(), QString("http://server/api/play?id=hd:3.1"));
+            QCOMPARE(backend.tile(1).value("url").toString(), QString("rtsp://camera"));
+            // A preset saved before there was a server goes through it too.
+            backend.removeTile(1);
+            QVERIFY(backend.loadPreset("Mine"));
+            QCOMPARE(backend.tileMaps().at(0).toMap().value("id").toString(), QString("hd:3.1"));
+            QCOMPARE(backend.count(), 2);
+            backend.setTiles({QVariantMap{{"url", "http://x/a"}, {"name", "A"}}});
+            QCOMPARE(backend.count(), 1);
+            backend.undo();
+            QCOMPARE(backend.count(), 2);
+        }
+        Backend restored(path);
+        QCOMPARE(restored.serverAddress(), QString("10.0.0.1"));
+        QVERIFY(!restored.logos());
+        QCOMPARE(restored.tile(0).value("id").toString(), QString("hd:3.1"));
+        QVERIFY(!restored.tile(1).contains("id"));
+    }
+
+    void serverSaysWhyTheTvCant()
+    {
+        Server server;
+        QVERIFY(!server.whyNot({QVariantMap{{"id", "hd:3.1"}}}).isEmpty());
+        QSignalSpy failed(&server, &Server::failed);
+        server.send({QVariantMap{{"id", "hd:3.1"}}}, 0, {});
+        QCOMPARE(failed.count(), 1);
+        QVERIFY(!server.sending());
+        QVERIFY(server.playUrl("hd:3.1").isEmpty());
     }
 
     void tunerStatusCountsBusyTuners()

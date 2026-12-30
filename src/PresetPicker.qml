@@ -24,30 +24,45 @@ Popup {
     // The preset waiting for a second click before it is deleted.
     property string confirmingDelete: ""
     readonly property string typedName: nameField.text.trim()
-    readonly property bool overwriting: typedName !== "" && backend.hasPreset(typedName)
+    readonly property bool overwriting: typedName !== "" && (sharing ? server.hasPreset(typedName) : backend.hasPreset(typedName))
+    // Grids on the server are the TV's and the phones' too.
+    readonly property string obstacle: opened && server.connected ? server.whyNot(backend.count > 0 ? backend.tileMaps() : []) : ""
+    readonly property bool sharing: server.connected && share.checked && obstacle === ""
+    readonly property var all: server.presets.concat(backend.presets)
+    property bool confirmingShared: false
 
     function save() {
-        if (backend.savePreset(typedName)) {
+        if (typedName === "" || backend.count === 0)
+            return
+        if (sharing) {
+            server.savePreset(typedName, backend.tileMaps())
+            nameField.text = ""
+            close()
+        } else if (backend.savePreset(typedName)) {
             nameField.text = ""
             close()
         }
     }
-    function load(name) {
-        if (backend.loadPreset(name)) {
+    function load(preset) {
+        if (preset.shared)
+            backend.setTiles(server.presetTiles(preset.name))
+        if (preset.shared || backend.loadPreset(preset.name)) {
             win.maximizedIndex = -1
             win.focusIndex = 0
             close()
         }
     }
     function current() {
-        return list.currentIndex >= 0 && list.currentIndex < backend.presets.length
-            ? backend.presets[list.currentIndex] : null
+        return list.currentIndex >= 0 && list.currentIndex < all.length
+            ? all[list.currentIndex] : null
     }
 
     onOpened: {
         nameField.text = ""
         confirmingDelete = ""
-        list.currentIndex = backend.presets.length > 0 ? 0 : -1
+        if (server.connected)
+            server.refresh()
+        list.currentIndex = all.length > 0 ? 0 : -1
         nameField.forceActiveFocus()
     }
 
@@ -75,8 +90,8 @@ Popup {
                 Keys.onUpPressed: list.decrementCurrentIndex()
                 // Enter saves what was typed, or loads the highlighted preset
                 // when nothing was.
-                Keys.onReturnPressed: presets.typedName ? presets.save() : (presets.current() && presets.load(presets.current().name))
-                Keys.onEnterPressed: presets.typedName ? presets.save() : (presets.current() && presets.load(presets.current().name))
+                Keys.onReturnPressed: presets.typedName ? presets.save() : (presets.current() && presets.load(presets.current()))
+                Keys.onEnterPressed: presets.typedName ? presets.save() : (presets.current() && presets.load(presets.current()))
             }
             Button {
                 text: presets.overwriting ? qsTr("Replace") : qsTr("Save")
@@ -84,6 +99,14 @@ Popup {
                 enabled: presets.typedName !== "" && backend.count > 0
                 onClicked: presets.save()
             }
+        }
+
+        CheckBox {
+            id: share
+            visible: server.connected && backend.count > 0
+            enabled: presets.obstacle === ""
+            checked: true
+            text: presets.obstacle === "" ? qsTr("Share with the TV") : presets.obstacle
         }
 
         Label {
@@ -100,7 +123,7 @@ Popup {
             Layout.fillWidth: true
             Layout.fillHeight: true
             clip: true
-            model: backend.presets
+            model: presets.all
             highlightMoveDuration: 0
             ScrollBar.vertical: ScrollBar {}
 
@@ -110,7 +133,7 @@ Popup {
                 required property int index
                 width: ListView.view.width
                 highlighted: ListView.isCurrentItem
-                onClicked: presets.load(modelData.name)
+                onClicked: presets.load(modelData)
 
                 contentItem: RowLayout {
                     spacing: 10
@@ -126,6 +149,13 @@ Popup {
                                 font.weight: Font.DemiBold
                                 elide: Text.ElideRight
                                 Layout.maximumWidth: list.width * 0.45
+                            }
+                            Label {
+                                visible: !!row.modelData.shared
+                                text: qsTr("Shared with the TV")
+                                color: theme.accent
+                                font.pixelSize: 11
+                                font.weight: Font.DemiBold
                             }
                             Label {
                                 visible: row.modelData.isDefault
@@ -148,18 +178,25 @@ Popup {
 
                     Button {
                         flat: true
+                        visible: !row.modelData.shared
                         text: row.modelData.isDefault ? qsTr("Unset default") : qsTr("Make default")
                         onClicked: backend.setDefaultPreset(row.modelData.isDefault ? "" : row.modelData.name)
                     }
                     Button {
                         flat: true
-                        text: presets.confirmingDelete === row.modelData.name ? qsTr("Really delete?") : qsTr("Delete")
-                        Material.foreground: presets.confirmingDelete === row.modelData.name ? "#ff8a80" : "#e8e8ec"
+                        readonly property bool confirming: presets.confirmingDelete === row.modelData.name
+                                                           && presets.confirmingShared === !!row.modelData.shared
+                        text: confirming ? qsTr("Really delete?") : qsTr("Delete")
+                        Material.foreground: confirming ? "#ff8a80" : "#e8e8ec"
                         onClicked: {
-                            if (presets.confirmingDelete === row.modelData.name) {
+                            if (confirming) {
                                 presets.confirmingDelete = ""
-                                backend.deletePreset(row.modelData.name)
+                                if (row.modelData.shared)
+                                    server.deletePreset(row.modelData.name)
+                                else
+                                    backend.deletePreset(row.modelData.name)
                             } else {
+                                presets.confirmingShared = !!row.modelData.shared
                                 presets.confirmingDelete = row.modelData.name
                             }
                         }
@@ -185,7 +222,7 @@ Popup {
             font.pixelSize: 12
             text: backend.defaultPreset
                   ? qsTr("Multiview opens with “%1”. Loading a preset can be undone with Ctrl+Z.").arg(backend.defaultPreset)
-                  : qsTr("Without a default, Multiview reopens the last grid. Loading a preset can be undone with Ctrl+Z.")
+                  : qsTr("Without a default, Multiview starts with a menu. Loading a preset can be undone with Ctrl+Z.")
         }
     }
 }

@@ -26,14 +26,60 @@ ApplicationWindow {
     property int dragIndex: -1
     property int dropIndex: -1
 
+    // After a grid is sent, its sound is on the TV and not here as well.
+    property bool soundOnTv: false
+    // The buttons over the grid show while the mouse is moving.
+    readonly property bool chrome: chromeTimer.running || sendButton.hovered || menuButton.hovered
+
+    function tileItem(index) { return tiles.itemAt(index) }
+    function sendToTv() {
+        if (backend.serverAddress === "") {
+            openPicker(false)
+            say(qsTr("Add the Multiview server's address first"), true)
+            return
+        }
+        var places = {}
+        for (var i = 0; i < tiles.count; ++i) {
+            var tile = tiles.itemAt(i)
+            if (tile && tile.placeKnown)
+                places[tile.channelId] = tile.place
+        }
+        server.send(backend.tileMaps(), focusIndex, places)
+    }
+    function say(text, problem) {
+        notice.text = text
+        notice.problem = problem
+        noticeTimer.restart()
+    }
+    function toggleMute() {
+        if (soundOnTv)
+            soundOnTv = false
+        else
+            backend.muted = !backend.muted
+    }
+
+    Connections {
+        target: server
+        function onSent(playerOnline) {
+            for (var i = 0; i < tiles.count; ++i)
+                tiles.itemAt(i).handOver()
+            win.soundOnTv = true
+            win.say(playerOnline ? qsTr("On the TV. Its sound is off here; M brings it back.")
+                                 : qsTr("Sent, but the TV's player isn't connected"), !playerOnline)
+        }
+        function onFailed(error) { win.say(error, true) }
+    }
+
     function clampFocus() {
         focusIndex = Math.max(0, Math.min(focusIndex, backend.count - 1))
         if (maximizedIndex >= backend.count)
             maximizedIndex = -1
     }
     function moveFocus(dx, dy) {
-        if (backend.count === 0)
+        if (backend.count === 0) {
+            startMenu.move(dy)
             return
+        }
         maximizedIndex = -1
         var col = focusIndex % grid.cols, row = Math.floor(focusIndex / grid.cols)
         col = Math.max(0, Math.min(grid.cols - 1, col + dx))
@@ -56,7 +102,11 @@ ApplicationWindow {
     }
     function stepChannel(step) {
         var tile = backend.tile(focusIndex)
-        var next = hdhomerun.adjacentChannel(tile.url || "", step)
+        var next = server.connected ? hdhomerun.adjacentChannelIn(server.channels, tile.url || "", step) : {}
+        if (!next.url)
+            next = hdhomerun.adjacentChannel(tile.url || "", step)
+        if (!next.url)
+            next = playlist.adjacentChannel(tile.url || "", step)
         if (next.url)
             backend.replaceTile(focusIndex, next)
     }
@@ -71,7 +121,11 @@ ApplicationWindow {
 
     Connections {
         target: backend
-        function onCountChanged() { win.clampFocus() }
+        function onCountChanged() {
+            win.clampFocus()
+            if (backend.count === 0)
+                win.soundOnTv = false
+        }
     }
 
     Shortcut { sequence: "?"; context: Qt.ApplicationShortcut; onActivated: win.helpVisible = !win.helpVisible }
@@ -85,12 +139,18 @@ ApplicationWindow {
         }
     }
     Shortcut { sequence: "A"; context: Qt.ApplicationShortcut; enabled: win.gridKeys; onActivated: win.openPicker(false) }
-    Shortcut { sequences: ["Return", "Enter", "C"]; context: Qt.ApplicationShortcut; enabled: win.gridKeys; onActivated: win.openPicker(true) }
+    Shortcut { sequences: ["Return", "Enter", "C"]; context: Qt.ApplicationShortcut; enabled: win.gridKeys; onActivated: backend.count > 0 ? win.openPicker(true) : startMenu.chooseCurrent() }
+    Shortcut { sequence: "N"; context: Qt.ApplicationShortcut; enabled: win.gridKeys && backend.count > 0; onActivated: backend.putAway() }
     Shortcut { sequences: ["Delete", "X"]; context: Qt.ApplicationShortcut; enabled: win.gridKeys && backend.count > 0; onActivated: backend.removeTile(win.focusIndex) }
     Shortcut { sequence: "Space"; context: Qt.ApplicationShortcut; enabled: win.gridKeys; onActivated: win.toggleMaximize() }
     Shortcut { sequence: "F"; context: Qt.ApplicationShortcut; enabled: win.gridKeys
         onActivated: win.visibility === Window.FullScreen ? win.showNormal() : win.showFullScreen() }
-    Shortcut { sequence: "M"; context: Qt.ApplicationShortcut; enabled: win.gridKeys; onActivated: backend.muted = !backend.muted }
+    Shortcut { sequence: "M"; context: Qt.ApplicationShortcut; enabled: win.gridKeys; onActivated: win.toggleMute() }
+    Shortcut { sequence: "T"; context: Qt.ApplicationShortcut; enabled: win.gridKeys && backend.count > 0 && !server.sending; onActivated: win.sendToTv() }
+    Shortcut { sequence: "G"; context: Qt.ApplicationShortcut; enabled: win.gridKeys; onActivated: backend.logos = !backend.logos }
+    Shortcut { sequence: "Shift+Space"; context: Qt.ApplicationShortcut; enabled: win.gridKeys && backend.count > 0; onActivated: win.tileItem(win.focusIndex).togglePause() }
+    Shortcut { sequence: ","; context: Qt.ApplicationShortcut; enabled: win.gridKeys && backend.count > 0; onActivated: win.tileItem(win.focusIndex).skip(-10) }
+    Shortcut { sequence: "."; context: Qt.ApplicationShortcut; enabled: win.gridKeys && backend.count > 0; onActivated: win.tileItem(win.focusIndex).skip(30) }
     Shortcut { sequences: ["=", "+"]; context: Qt.ApplicationShortcut; enabled: win.gridKeys; onActivated: backend.volume += 5 }
     Shortcut { sequence: "-"; context: Qt.ApplicationShortcut; enabled: win.gridKeys; onActivated: backend.volume -= 5 }
     Shortcut { sequences: ["PgUp", "]"]; context: Qt.ApplicationShortcut; enabled: win.gridKeys; onActivated: win.stepChannel(1) }
@@ -137,6 +197,7 @@ ApplicationWindow {
             readonly property int lastRowCount: backend.count - (rows - 1) * cols
 
             Repeater {
+                id: tiles
                 model: backend
                 delegate: StreamTile {
                     id: cell
@@ -145,6 +206,10 @@ ApplicationWindow {
                     required property string number
                     required property string name
                     required property bool silent
+                    channelId: model.channelId
+                    required property var model
+                    // Naming the channels makes the logos follow the list.
+                    logo: backend.logos && server.channels ? server.logoUrl(model.channelId) : ""
 
                     readonly property int col: index % grid.cols
                     readonly property int row: Math.floor(index / grid.cols)
@@ -166,7 +231,7 @@ ApplicationWindow {
                     noAudio: silent
                     focused: win.focusIndex === index
                     showFocus: backend.count > 1 && win.maximizedIndex < 0
-                    muted: backend.muted || win.focusIndex !== index
+                    muted: backend.muted || win.soundOnTv || win.focusIndex !== index
                     volume: backend.volume
                     dragging: win.dragIndex === index
                     dropTarget: win.dragIndex >= 0 && win.dropIndex === index && win.dropIndex !== win.dragIndex
@@ -194,39 +259,77 @@ ApplicationWindow {
             }
         }
 
-        ColumnLayout {
-            anchors.centerIn: parent
+        StartMenu {
+            id: startMenu
+            anchors.fill: parent
             visible: backend.count === 0
-            spacing: 16
+            onOneChannel: win.openPicker(false)
+            onNewGrid: { picker.building = true; win.openPicker(false) }
+            onStarted: { win.maximizedIndex = -1; win.focusIndex = 0 }
+        }
 
-            Label {
-                Layout.alignment: Qt.AlignHCenter
-                text: "Multiview"
-                font.pixelSize: 34
-                font.weight: Font.DemiBold
+        HoverHandler {
+            property point last
+            onPointChanged: {
+                if (point.position.x !== last.x || point.position.y !== last.y)
+                    chromeTimer.restart()
+                last = point.position
             }
+        }
+        Timer { id: chromeTimer; interval: 2500 }
+
+        Button {
+            id: menuButton
+            anchors.top: parent.top
+            anchors.left: parent.left
+            anchors.margins: 6
+            z: 5
+            visible: backend.count > 0 && win.chrome
+            text: qsTr("Menu")
+            flat: true
+            background: Rectangle { color: parent.hovered ? "#f0202026" : "#d0101014"; radius: Math.min(4, theme.radius) }
+            focusPolicy: Qt.NoFocus
+            Material.roundedScale: theme.radius
+            onClicked: backend.putAway()
+        }
+
+        Button {
+            id: sendButton
+            anchors.top: parent.top
+            anchors.left: menuButton.right
+            anchors.margins: 6
+            z: 5
+            visible: backend.serverAddress !== "" && backend.count > 0 && (win.chrome || server.sending)
+            enabled: !server.sending
+            text: server.sending ? qsTr("Sending…") : qsTr("Send to TV")
+            highlighted: true
+            focusPolicy: Qt.NoFocus
+            Material.roundedScale: theme.radius
+            onClicked: win.sendToTv()
+        }
+
+        Rectangle {
+            anchors.horizontalCenter: parent.horizontalCenter
+            anchors.top: parent.top
+            anchors.topMargin: 24
+            width: Math.min(parent.width - 48, notice.implicitWidth + 32)
+            height: notice.implicitHeight + 16
+            radius: theme.radius
+            color: "#f0141418"
+            opacity: noticeTimer.running ? 1 : 0
+            visible: opacity > 0
+            z: 30
+            Behavior on opacity { NumberAnimation { duration: 150 } }
             Label {
-                Layout.alignment: Qt.AlignHCenter
-                text: hdhomerun.deviceName
-                      ? qsTr("%1 found with %2 channels").arg(hdhomerun.deviceName).arg(hdhomerun.channels.length)
-                      : hdhomerun.loading ? qsTr("Looking for the tuner…") : hdhomerun.error
-                color: hdhomerun.error && !hdhomerun.deviceName ? "#ff8a80" : "#b0b0b8"
+                id: notice
+                property bool problem: false
+                anchors.centerIn: parent
+                width: Math.min(implicitWidth, parent.width - 32)
                 wrapMode: Text.Wrap
                 horizontalAlignment: Text.AlignHCenter
-                Layout.maximumWidth: 520
+                color: problem ? "#ff8a80" : "white"
             }
-            Button {
-                Layout.alignment: Qt.AlignHCenter
-                text: qsTr("Add a channel")
-                highlighted: true
-                onClicked: win.openPicker(false)
-            }
-            Label {
-                Layout.alignment: Qt.AlignHCenter
-                text: backend.presets.length > 0 ? qsTr("Press A to add, P for presets, ? for all shortcuts")
-                                                 : qsTr("Press A to add, ? for all shortcuts")
-                color: "#808088"
-            }
+            Timer { id: noticeTimer; interval: 5000 }
         }
 
         // Volume changes flash briefly in the corner.

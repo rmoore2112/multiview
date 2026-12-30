@@ -11,12 +11,15 @@
 #include <QUrl>
 
 QVariantMap Tile::toMap() const {
-    return {{"url", url}, {"number", number}, {"name", name}, {"silent", silent}};
+    QVariantMap map{{"url", url}, {"number", number}, {"name", name}, {"silent", silent}};
+    if (!id.isEmpty())
+        map.insert("id", id);
+    return map;
 }
 
 Tile Tile::fromMap(const QVariantMap &map) {
     return {map.value("url").toString().trimmed(), map.value("number").toString(), map.value("name").toString(),
-            map.value("silent").toBool()};
+            map.value("silent").toBool(), map.value("id").toString()};
 }
 
 Backend::Backend(const QString &configPath, QObject *parent)
@@ -49,12 +52,14 @@ QVariant Backend::data(const QModelIndex &index, int role) const {
     case NumberRole: return tile.number;
     case NameRole: return tile.name;
     case SilentRole: return tile.silent;
+    case ChannelIdRole: return tile.id;
     default: return {};
     }
 }
 
 QHash<int, QByteArray> Backend::roleNames() const {
-    return {{UrlRole, "url"}, {NumberRole, "number"}, {NameRole, "name"}, {SilentRole, "silent"}};
+    return {{UrlRole, "url"}, {NumberRole, "number"}, {NameRole, "name"}, {SilentRole, "silent"},
+            {ChannelIdRole, "channelId"}};
 }
 
 void Backend::setMuted(bool muted) {
@@ -81,6 +86,80 @@ void Backend::setHdhomerunAddress(const QString &address) {
     m_hdhomerunAddress = value;
     emit hdhomerunAddressChanged();
     scheduleSave();
+}
+
+void Backend::setPlaylistUrl(const QString &url) {
+    const QString value = url.trimmed();
+    if (value == m_playlistUrl)
+        return;
+    m_playlistUrl = value;
+    emit playlistUrlChanged();
+    scheduleSave();
+}
+
+void Backend::setServerAddress(const QString &address) {
+    const QString value = address.trimmed();
+    if (value == m_serverAddress)
+        return;
+    m_serverAddress = value;
+    emit serverAddressChanged();
+    scheduleSave();
+}
+
+void Backend::setLogos(bool logos) {
+    if (logos == m_logos)
+        return;
+    m_logos = logos;
+    emit logosChanged();
+    scheduleSave();
+}
+
+QVariantList Backend::tileMaps() const {
+    QVariantList list;
+    for (const Tile &tile : m_tiles)
+        list.append(tile.toMap());
+    return list;
+}
+
+QVariantList Backend::lastGrid() const {
+    QVariantList list;
+    for (const Tile &tile : m_lastGrid)
+        list.append(tile.toMap());
+    return list;
+}
+
+void Backend::putAway() {
+    if (m_tiles.isEmpty())
+        return;
+    m_lastGrid = m_tiles;
+    emit lastGridChanged();
+    edit({});
+}
+
+QList<Tile> Backend::resolved(QList<Tile> tiles) const {
+    if (m_resolver)
+        for (Tile &tile : tiles)
+            tile = m_resolver(tile);
+    return tiles;
+}
+
+void Backend::resolve() {
+    if (const QList<Tile> last = resolved(m_lastGrid); last != m_lastGrid) {
+        m_lastGrid = last;
+        emit lastGridChanged();
+    }
+    const QList<Tile> tiles = resolved(m_tiles);
+    if (tiles != m_tiles)
+        apply(tiles);
+}
+
+void Backend::setTiles(const QVariantList &maps) {
+    QList<Tile> tiles;
+    for (const QVariant &map : maps)
+        if (const Tile tile = Tile::fromMap(map.toMap()); !tile.url.isEmpty())
+            tiles.append(tile);
+    if (!tiles.isEmpty() && resolved(tiles) != m_tiles)
+        edit(tiles);
 }
 
 int Backend::addTile(const QVariantMap &map) {
@@ -202,7 +281,7 @@ bool Backend::loadPreset(const QString &name) {
     const auto it = m_presets.constFind(name.trimmed());
     if (it == m_presets.cend())
         return false;
-    if (it.value() != m_tiles)
+    if (resolved(it.value()) != m_tiles)
         edit(it.value());
     return true;
 }
@@ -229,7 +308,7 @@ void Backend::setDefaultPreset(const QString &name) {
 void Backend::edit(const QList<Tile> &tiles) {
     m_undo.append(m_tiles);
     m_redo.clear();
-    apply(tiles);
+    apply(resolved(tiles));
     emit historyChanged();
 }
 
@@ -276,6 +355,8 @@ QString Backend::describeFailure(const QString &error) const {
         return tr("All tuners are busy, or the channel has no signal");
     if (error.contains("404"))
         return tr("The tuner doesn't have this channel");
+    if (error.contains("504"))
+        return tr("The channel isn't sending anything");
     if (error.contains("refused", Qt::CaseInsensitive) || error.contains("timed out", Qt::CaseInsensitive)
         || error.contains("No route", Qt::CaseInsensitive) || error.contains("resolve", Qt::CaseInsensitive))
         return tr("Can't reach the stream");
@@ -293,6 +374,9 @@ void Backend::load() {
     const QJsonObject root = QJsonDocument::fromJson(file.readAll()).object();
     if (root.contains("hdhomerun"))
         m_hdhomerunAddress = root.value("hdhomerun").toString(m_hdhomerunAddress);
+    m_playlistUrl = root.value("playlist").toString();
+    m_serverAddress = root.value("server").toString();
+    m_logos = root.value("logos").toBool(true);
     m_muted = root.value("muted").toBool();
     m_volume = qBound(0, root.value("volume").toInt(100), 130);
     auto readTiles = [](const QJsonArray &array) {
@@ -329,8 +413,15 @@ void Backend::save() {
     QJsonObject presets;
     for (auto it = m_presets.cbegin(); it != m_presets.cend(); ++it)
         presets.insert(it.key(), writeTiles(it.value()));
+    // Quitting from the start menu keeps the grid it offers.
     QJsonObject root{{"hdhomerun", m_hdhomerunAddress}, {"muted", m_muted}, {"volume", m_volume},
-                     {"tiles", writeTiles(m_tiles)}, {"presets", presets}};
+                     {"tiles", writeTiles(m_tiles.isEmpty() ? m_lastGrid : m_tiles)}, {"presets", presets}};
+    if (!m_playlistUrl.isEmpty())
+        root.insert("playlist", m_playlistUrl);
+    if (!m_serverAddress.isEmpty())
+        root.insert("server", m_serverAddress);
+    if (!m_logos)
+        root.insert("logos", false);
     if (!m_defaultPreset.isEmpty())
         root.insert("defaultPreset", m_defaultPreset);
 

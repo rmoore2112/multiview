@@ -40,7 +40,13 @@ public:
     // The next playable channel after (or before, with a negative step) the
     // one at url, wrapping around; empty when url isn't in the lineup.
     Q_INVOKABLE QVariantMap adjacentChannel(const QString &url, int step) const;
+    Q_INVOKABLE QVariantMap adjacentChannelIn(const QVariantList &channels, const QString &url, int step) const {
+        return adjacentIn(channels, url, step);
+    }
     Q_INVOKABLE bool ownsUrl(const QString &url) const;
+
+    // The same step through any list of channels.
+    static QVariantMap adjacentIn(const QVariantList &channels, const QString &url, int step);
 
     static QString normalizeAddress(const QString &address);
     static QVariantList parseLineup(const QByteArray &json, QString *error = nullptr);

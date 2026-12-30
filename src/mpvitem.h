@@ -18,10 +18,18 @@ class MpvItem : public QQuickFramebufferObject {
     Q_PROPERTY(int volume READ volume WRITE setVolume NOTIFY volumeChanged)
     Q_PROPERTY(Status status READ status NOTIFY statusChanged)
     Q_PROPERTY(QString errorString READ errorString NOTIFY statusChanged)
+    // A video, unlike a live stream, has a place in it, an end, and can pause.
+    // Set these before the source.
+    Q_PROPERTY(bool live MEMBER m_live)
+    Q_PROPERTY(double startAt MEMBER m_position)
+    Q_PROPERTY(int audioTrack MEMBER m_audioTrack)
+    Q_PROPERTY(double position READ position NOTIFY positionChanged)
+    Q_PROPERTY(double duration READ duration NOTIFY durationChanged)
+    Q_PROPERTY(bool paused READ paused WRITE setPaused NOTIFY pausedChanged)
     Q_PROPERTY(QString videoFormat READ videoFormat NOTIFY videoFormatChanged)
 
 public:
-    enum Status { Idle, Loading, Playing, Failed };
+    enum Status { Idle, Loading, Playing, Failed, Finished };
     Q_ENUM(Status)
 
     explicit MpvItem(QQuickItem *parent = nullptr);
@@ -39,7 +47,13 @@ public:
     QString errorString() const { return m_error; }
     QString videoFormat() const;
 
+    double position() const { return m_position; }
+    double duration() const { return m_duration; }
+    bool paused() const { return m_paused; }
+    void setPaused(bool paused);
+
     Q_INVOKABLE void reload();
+    Q_INVOKABLE void seek(double position);
 
 signals:
     void sourceChanged();
@@ -47,6 +61,9 @@ signals:
     void volumeChanged();
     void statusChanged();
     void videoFormatChanged();
+    void positionChanged();
+    void durationChanged();
+    void pausedChanged();
 
 private slots:
     void processEvents();
@@ -54,6 +71,7 @@ private slots:
 private:
     void handleEvent(mpv_event *event);
     void setStatus(Status status, const QString &error = {});
+    void askPosition();
     void failAndRetry(const QString &error);
 
     mpv_handle *m_mpv = nullptr;
@@ -67,4 +85,10 @@ private:
     QString m_codec;
     qint64 m_height = 0;
     QTimer m_retry;
+    bool m_live = true, m_paused = false;
+    int m_audioTrack = 0;
+    double m_position = 0, m_duration = 0;
+    // Tells answers about this source and place from late ones about another.
+    quint64 m_asked = 1;
+    QTimer m_clock;
 };
