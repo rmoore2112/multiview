@@ -150,6 +150,8 @@ MpvItem::MpvItem(QQuickItem *parent)
     mpv_observe_property(m_mpv, 0, "video-format", MPV_FORMAT_STRING);
     mpv_observe_property(m_mpv, 0, "height", MPV_FORMAT_INT64);
     mpv_observe_property(m_mpv, 0, "duration", MPV_FORMAT_DOUBLE);
+    mpv_observe_property(m_mpv, 0, "track-list", MPV_FORMAT_NODE);
+    mpv_observe_property(m_mpv, 0, "paused-for-cache", MPV_FORMAT_FLAG);
     mpv_set_wakeup_callback(m_mpv, onWakeup, this);
 
     if (mpv_initialize(m_mpv) < 0) {
@@ -205,6 +207,8 @@ void MpvItem::reload() {
         options = "start=" + QByteArray::number(m_position, 'f', 2);
         if (m_audioTrack > 0)
             options += ",aid=" + QByteArray::number(m_audioTrack);
+    } else if (m_reserve > 0) {
+        options = "cache-pause-initial=yes,cache-pause-wait=" + QByteArray::number(m_reserve);
     }
     const char *load[] = {"loadfile", url.constData(), "replace", "-1", options.constData(), nullptr};
     mpv_command_async(m_mpv, 0, load);
@@ -268,6 +272,47 @@ QString MpvItem::videoFormat() const {
     return m_height > 0 ? QStringLiteral("%1 · %2").arg(m_height).arg(friendlyCodec(m_codec)) : friendlyCodec(m_codec);
 }
 
+// Some IPTV channels carry the same picture in several sizes, in any order,
+// and mpv takes the first.
+void MpvItem::takeLargestPicture(const mpv_node &tracks) {
+    if (tracks.format != MPV_FORMAT_NODE_ARRAY)
+        return;
+    int64_t best = 0, bestArea = 0, selected = 0, selectedArea = 0;
+    for (int i = 0; i < tracks.u.list->num; ++i) {
+        const mpv_node &track = tracks.u.list->values[i];
+        if (track.format != MPV_FORMAT_NODE_MAP)
+            continue;
+        int64_t id = 0, width = 0, height = 0;
+        bool video = false, chosen = false;
+        for (int k = 0; k < track.u.list->num; ++k) {
+            const QByteArray key = track.u.list->keys[k];
+            const mpv_node &value = track.u.list->values[k];
+            if (key == "type" && value.format == MPV_FORMAT_STRING)
+                video = qstrcmp(value.u.string, "video") == 0;
+            else if (key == "selected" && value.format == MPV_FORMAT_FLAG)
+                chosen = value.u.flag;
+            else if (key == "id" && value.format == MPV_FORMAT_INT64)
+                id = value.u.int64;
+            else if (key == "demux-w" && value.format == MPV_FORMAT_INT64)
+                width = value.u.int64;
+            else if (key == "demux-h" && value.format == MPV_FORMAT_INT64)
+                height = value.u.int64;
+        }
+        if (!video)
+            continue;
+        if (width * height > bestArea) {
+            best = id;
+            bestArea = width * height;
+        }
+        if (chosen) {
+            selected = id;
+            selectedArea = width * height;
+        }
+    }
+    if (selected && best != selected && bestArea > selectedArea)
+        mpv_set_property_async(m_mpv, 0, "vid", MPV_FORMAT_INT64, &best);
+}
+
 void MpvItem::processEvents() {
     while (m_mpv) {
         mpv_event *event = mpv_wait_event(m_mpv, 0);
@@ -326,6 +371,11 @@ void MpvItem::handleEvent(mpv_event *event) {
         } else if (name == "height") {
             m_height = property->format == MPV_FORMAT_INT64 ? *static_cast<int64_t *>(property->data) : 0;
             emit videoFormatChanged();
+        } else if (name == "track-list" && m_live && property->format == MPV_FORMAT_NODE) {
+            takeLargestPicture(*static_cast<mpv_node *>(property->data));
+        } else if (name == "paused-for-cache") {
+            m_buffering = property->format == MPV_FORMAT_FLAG && *static_cast<int *>(property->data);
+            emit bufferingChanged();
         } else if (name == "duration" && property->format == MPV_FORMAT_DOUBLE) {
             m_duration = *static_cast<double *>(property->data);
             emit durationChanged();

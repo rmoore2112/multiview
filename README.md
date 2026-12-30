@@ -31,6 +31,8 @@ tile you focus, and the whole grid is driven from the keyboard.
   as the default that opens at launch.
 - **Built for weak GPUs too.** Each tile is a libmpv player that decodes on
   the GPU with VA-API and deinterlaces broadcast 1080i.
+- **Smooth internet channels.** IPTV arrives in bursts, so a channel saves up
+  about 10 seconds before it plays, and the largest picture on offer is used.
 - **Recovers on its own.** A dropped stream or a busy tuner is shown on the
   tile in plain words, and the tile reconnects by itself.
 - **Feels like Omarchy.** Follows the theme's accent color, window rounding,

@@ -36,6 +36,9 @@ Rectangle {
         handedOver = false
         video.source = ""
         video.live = !isVideo
+        // Internet channels come in bursts, seconds apart; the antenna doesn't.
+        video.reserve = !isVideo && /^https?:/.test(streamUrl) && channelId.indexOf("hd:") !== 0
+                        && !hdhomerun.ownsUrl(streamUrl) ? 10 : 0
         if (isVideo)
             server.lookup(channelId)
         else
@@ -251,7 +254,7 @@ Rectangle {
 
     BusyIndicator {
         anchors.centerIn: parent
-        running: video.status === MpvVideo.Loading || tile.isVideo && video.source === "" && tile.lookupError === ""
+        running: video.status === MpvVideo.Loading || video.buffering || tile.isVideo && video.source === "" && tile.lookupError === ""
         visible: running
     }
 
