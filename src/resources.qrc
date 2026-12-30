@@ -3,6 +3,8 @@
         <file alias="Main.qml">Main.qml</file>
         <file alias="StreamTile.qml">StreamTile.qml</file>
         <file alias="ChannelPicker.qml">ChannelPicker.qml</file>
+        <file alias="StartMenu.qml">StartMenu.qml</file>
+        <file alias="LibraryView.qml">LibraryView.qml</file>
         <file alias="ShortcutHelp.qml">ShortcutHelp.qml</file>
         <file alias="PresetPicker.qml">PresetPicker.qml</file>
         <file alias="i18n/en.json">i18n/en.json</file>

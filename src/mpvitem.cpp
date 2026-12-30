@@ -119,6 +119,9 @@ MpvItem::MpvItem(QQuickItem *parent)
     m_retry.setInterval(5000);
     connect(&m_retry, &QTimer::timeout, this, &MpvItem::reload);
 
+    m_clock.setInterval(1000);
+    connect(&m_clock, &QTimer::timeout, this, &MpvItem::askPosition);
+
     m_mpv = mpv_create();
     if (!m_mpv) {
         setStatus(Failed, tr("mpv could not start"));
@@ -146,6 +149,9 @@ MpvItem::MpvItem(QQuickItem *parent)
     mpv_request_log_messages(m_mpv, "error");
     mpv_observe_property(m_mpv, 0, "video-format", MPV_FORMAT_STRING);
     mpv_observe_property(m_mpv, 0, "height", MPV_FORMAT_INT64);
+    mpv_observe_property(m_mpv, 0, "duration", MPV_FORMAT_DOUBLE);
+    mpv_observe_property(m_mpv, 0, "track-list", MPV_FORMAT_NODE);
+    mpv_observe_property(m_mpv, 0, "paused-for-cache", MPV_FORMAT_FLAG);
     mpv_set_wakeup_callback(m_mpv, onWakeup, this);
 
     if (mpv_initialize(m_mpv) < 0) {
@@ -178,12 +184,14 @@ void MpvItem::setSource(const QString &source) {
     if (source == m_source)
         return;
     m_source = source;
+    setPaused(false);
     emit sourceChanged();
     reload();
 }
 
 void MpvItem::reload() {
     m_retry.stop();
+    ++m_asked;
     if (!m_mpv)
         return;
     if (m_source.isEmpty()) {
@@ -193,9 +201,46 @@ void MpvItem::reload() {
         return;
     }
     const QByteArray url = m_source.toUtf8();
-    const char *load[] = {"loadfile", url.constData(), "replace", nullptr};
+    // After a dropped connection a video carries on from where it was.
+    QByteArray options;
+    if (!m_live) {
+        options = "start=" + QByteArray::number(m_position, 'f', 2);
+        if (m_audioTrack > 0)
+            options += ",aid=" + QByteArray::number(m_audioTrack);
+    } else if (m_reserve > 0) {
+        options = "cache-pause-initial=yes,cache-pause-wait=" + QByteArray::number(m_reserve);
+    }
+    const char *load[] = {"loadfile", url.constData(), "replace", "-1", options.constData(), nullptr};
     mpv_command_async(m_mpv, 0, load);
     setStatus(Loading);
+}
+
+void MpvItem::setPaused(bool paused) {
+    if (paused == m_paused)
+        return;
+    m_paused = paused;
+    if (m_mpv) {
+        int flag = paused;
+        mpv_set_property_async(m_mpv, 0, "pause", MPV_FORMAT_FLAG, &flag);
+    }
+    emit pausedChanged();
+}
+
+void MpvItem::seek(double position) {
+    if (!m_mpv || m_live || m_status != Playing)
+        return;
+    m_position = qBound(0.0, position, m_duration > 5 ? m_duration - 5 : position);
+    ++m_asked;
+    const QByteArray target = QByteArray::number(m_position, 'f', 2);
+    const char *seek[] = {"seek", target.constData(), "absolute", nullptr};
+    mpv_command_async(m_mpv, 0, seek);
+    m_clock.start();        // the next look is a full second away
+    emit positionChanged();
+}
+
+void MpvItem::askPosition() {
+    if (m_mpv && !m_live && m_status == Playing)
+        mpv_get_property_async(m_mpv, m_asked, "time-pos", MPV_FORMAT_DOUBLE);
 }
 
 void MpvItem::setMuted(bool muted) {
@@ -227,6 +272,47 @@ QString MpvItem::videoFormat() const {
     return m_height > 0 ? QStringLiteral("%1 · %2").arg(m_height).arg(friendlyCodec(m_codec)) : friendlyCodec(m_codec);
 }
 
+// Some IPTV channels carry the same picture in several sizes, in any order,
+// and mpv takes the first.
+void MpvItem::takeLargestPicture(const mpv_node &tracks) {
+    if (tracks.format != MPV_FORMAT_NODE_ARRAY)
+        return;
+    int64_t best = 0, bestArea = 0, selected = 0, selectedArea = 0;
+    for (int i = 0; i < tracks.u.list->num; ++i) {
+        const mpv_node &track = tracks.u.list->values[i];
+        if (track.format != MPV_FORMAT_NODE_MAP)
+            continue;
+        int64_t id = 0, width = 0, height = 0;
+        bool video = false, chosen = false;
+        for (int k = 0; k < track.u.list->num; ++k) {
+            const QByteArray key = track.u.list->keys[k];
+            const mpv_node &value = track.u.list->values[k];
+            if (key == "type" && value.format == MPV_FORMAT_STRING)
+                video = qstrcmp(value.u.string, "video") == 0;
+            else if (key == "selected" && value.format == MPV_FORMAT_FLAG)
+                chosen = value.u.flag;
+            else if (key == "id" && value.format == MPV_FORMAT_INT64)
+                id = value.u.int64;
+            else if (key == "demux-w" && value.format == MPV_FORMAT_INT64)
+                width = value.u.int64;
+            else if (key == "demux-h" && value.format == MPV_FORMAT_INT64)
+                height = value.u.int64;
+        }
+        if (!video)
+            continue;
+        if (width * height > bestArea) {
+            best = id;
+            bestArea = width * height;
+        }
+        if (chosen) {
+            selected = id;
+            selectedArea = width * height;
+        }
+    }
+    if (selected && best != selected && bestArea > selectedArea)
+        mpv_set_property_async(m_mpv, 0, "vid", MPV_FORMAT_INT64, &best);
+}
+
 void MpvItem::processEvents() {
     while (m_mpv) {
         mpv_event *event = mpv_wait_event(m_mpv, 0);
@@ -251,10 +337,25 @@ void MpvItem::handleEvent(mpv_event *event) {
         break;
     case MPV_EVENT_PLAYBACK_RESTART:
         setStatus(Playing);
+        if (!m_live && !m_clock.isActive())
+            m_clock.start();
+        break;
+    case MPV_EVENT_GET_PROPERTY_REPLY:
+        if (event->reply_userdata == m_asked && event->error >= 0 && m_status == Playing) {
+            m_position = *static_cast<double *>(static_cast<mpv_event_property *>(event->data)->data);
+            emit positionChanged();
+        }
         break;
     case MPV_EVENT_END_FILE: {
         auto *end = static_cast<mpv_event_end_file *>(event->data);
-        if (end->reason == MPV_END_FILE_REASON_ERROR)
+        const bool over = end->reason == MPV_END_FILE_REASON_EOF || end->reason == MPV_END_FILE_REASON_ERROR;
+        // mpv calls it an error when there was no sound device, so the place
+        // tells whether a video ended.
+        if (over && !m_live && m_duration > 0 && m_position > m_duration - 30) {
+            m_position = m_duration;
+            emit positionChanged();
+            setStatus(Finished);
+        } else if (end->reason == MPV_END_FILE_REASON_ERROR)
             failAndRetry(m_lastLog.isEmpty() ? QString::fromUtf8(mpv_error_string(end->error)) : m_lastLog);
         else if (end->reason == MPV_END_FILE_REASON_EOF)
             // A live stream never ends on purpose; a dropped connection does.
@@ -270,6 +371,14 @@ void MpvItem::handleEvent(mpv_event *event) {
         } else if (name == "height") {
             m_height = property->format == MPV_FORMAT_INT64 ? *static_cast<int64_t *>(property->data) : 0;
             emit videoFormatChanged();
+        } else if (name == "track-list" && m_live && property->format == MPV_FORMAT_NODE) {
+            takeLargestPicture(*static_cast<mpv_node *>(property->data));
+        } else if (name == "paused-for-cache") {
+            m_buffering = property->format == MPV_FORMAT_FLAG && *static_cast<int *>(property->data);
+            emit bufferingChanged();
+        } else if (name == "duration" && property->format == MPV_FORMAT_DOUBLE) {
+            m_duration = *static_cast<double *>(property->data);
+            emit durationChanged();
         }
         break;
     }
@@ -288,6 +397,8 @@ void MpvItem::setStatus(Status status, const QString &error) {
     if (status == m_status && error == m_error)
         return;
     m_status = status;
+    if (status != Playing)
+        m_clock.stop();
     m_error = error;
     emit statusChanged();
 }

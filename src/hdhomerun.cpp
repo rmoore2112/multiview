@@ -172,16 +172,20 @@ int HdHomeRun::parseTunersInUse(const QByteArray &json) {
 }
 
 QVariantMap HdHomeRun::adjacentChannel(const QString &url, int step) const {
+    return adjacentIn(m_channels, url, step);
+}
+
+QVariantMap HdHomeRun::adjacentIn(const QVariantList &channels, const QString &url, int step) {
     int index = -1;
-    for (int i = 0; i < m_channels.size(); ++i)
-        if (m_channels.at(i).toMap().value("url").toString() == url)
+    for (int i = 0; i < channels.size(); ++i)
+        if (channels.at(i).toMap().value("url").toString() == url)
             index = i;
     if (index < 0 || step == 0)
         return {};
-    const int count = m_channels.size();
+    const int count = channels.size();
     const int direction = step > 0 ? 1 : -1;
     for (int i = 1; i < count; ++i) {
-        const QVariantMap channel = m_channels.at(((index + direction * i) % count + count) % count).toMap();
+        const QVariantMap channel = channels.at(((index + direction * i) % count + count) % count).toMap();
         if (channel.value("playable").toBool())
             return channel;
     }

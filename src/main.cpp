@@ -14,6 +14,8 @@
 #include "cli.h"
 #include "hdhomerun.h"
 #include "mpvitem.h"
+#include "playlist.h"
+#include "server.h"
 #include "theme.h"
 #include "translator.h"
 
@@ -52,12 +54,30 @@ int main(int argc, char *argv[]) {
     hdhomerun.setAddress(backend.hdhomerunAddress());
     hdhomerun.setPolling(true);
 
+    Playlist playlist;
+    QObject::connect(&backend, &Backend::playlistUrlChanged, &playlist,
+                     [&] { playlist.setUrl(backend.playlistUrl()); });
+    playlist.setUrl(backend.playlistUrl());
+
+    Server server;
+    backend.setResolver([&](const Tile &tile) { return server.adopt(tile); });
+    QObject::connect(&backend, &Backend::serverAddressChanged, &server,
+                     [&] { server.setAddress(backend.serverAddress()); });
+    QObject::connect(&server, &Server::channelsChanged, &backend, &Backend::resolve);
+    server.setAddress(backend.serverAddress());
+
+    // Only a preset marked for it plays right away; otherwise the start menu asks.
+    if (backend.defaultPreset().isEmpty())
+        backend.putAway();
+
     QQmlApplicationEngine engine;
     QObject::connect(&translator, &Translator::changed, &engine, &QQmlEngine::retranslate);
     engine.rootContext()->setContextProperty("translator", &translator);
     engine.rootContext()->setContextProperty("theme", &theme);
     engine.rootContext()->setContextProperty("backend", &backend);
     engine.rootContext()->setContextProperty("hdhomerun", &hdhomerun);
+    engine.rootContext()->setContextProperty("playlist", &playlist);
+    engine.rootContext()->setContextProperty("server", &server);
     engine.load(QUrl("qrc:/Main.qml"));
     if (engine.rootObjects().isEmpty())
         return 1;

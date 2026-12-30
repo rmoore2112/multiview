@@ -10,6 +10,8 @@ HEADERS += \
     src/cli.h \
     src/hdhomerun.h \
     src/mpvitem.h \
+    src/playlist.h \
+    src/server.h \
     src/theme.h \
     src/translator.h
 
@@ -19,6 +21,8 @@ SOURCES += \
     src/cli.cpp \
     src/hdhomerun.cpp \
     src/mpvitem.cpp \
+    src/playlist.cpp \
+    src/server.cpp \
     src/theme.cpp \
     src/translator.cpp
 

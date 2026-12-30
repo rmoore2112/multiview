@@ -10,6 +10,7 @@ Rectangle {
 
     readonly property var shortcuts: [
         ["A", qsTr("Add a channel")],
+        ["N", qsTr("Back to the start menu")],
         ["Enter / C", qsTr("Change the focused tile's channel")],
         ["PgUp / PgDn", qsTr("Next or previous channel")],
         ["Space", qsTr("Maximize the focused tile")],
@@ -17,6 +18,10 @@ Rectangle {
         ["Shift + Arrows", qsTr("Swap the focused tile with its neighbor")],
         [qsTr("Drag"), qsTr("Drag a tile onto another to swap them")],
         ["P / Ctrl+S", qsTr("Presets: save, load, or set the default grid")],
+        ["T", qsTr("Send the grid to the TV")],
+        ["Shift + Space", qsTr("Pause or play a video")],
+        [", / .", qsTr("Skip back or ahead in a video")],
+        ["G", qsTr("Show or hide channel logos")],
         ["1 – 9", qsTr("Focus a tile")],
         ["X / Delete", qsTr("Remove the focused tile")],
         ["M", qsTr("Mute")],
